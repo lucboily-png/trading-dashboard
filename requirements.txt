@@ -5,4 +5,4 @@ pytz
 oandapyV20
 streamlit_autorefresh
 six
-kaleido
+kaleido>=1.0.0
