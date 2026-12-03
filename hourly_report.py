@@ -209,32 +209,75 @@ def analyse_pair(m30: pd.DataFrame, m5: pd.DataFrame) -> dict[str, Any]:
             reason = "Dernier swing M5 détecté; le prix n'a pas encore confirmé de réaction dans la zone 50–61,8 %."
 
         if state == "SETUP CONFIRMÉ — À VALIDER":
-            buffer = 0.2 * atr
-            if direction == "BULL":
-                entry = price
-                stop = fib5["zone_low"] - buffer
-                target = float(fib5["endpoint"]["price"])
-                risk = entry - stop
-                reward = target - entry
+            # Ne pas proposer un plan si le prix a déjà trop quitté la zone.
+            entry_low = float(fib5["zone_low"])
+            entry_high = float(fib5["zone_high"])
+            max_extension = 0.25 * atr
+            too_late = (
+                (direction == "BULL" and price > entry_high + max_extension)
+                or (direction == "BEAR" and price < entry_low - max_extension)
+            )
+            if too_late:
+                state = "CONFIRMATION TROP TARDIVE — ATTENDRE UN RETEST"
+                reason += " Le prix est déjà trop éloigné de la zone d'entrée; aucun prix à poursuivre."
             else:
-                entry = price
-                stop = fib5["zone_high"] + buffer
-                target = float(fib5["endpoint"]["price"])
-                risk = stop - entry
-                reward = entry - target
-            rr = reward / risk if risk > 0 else 0.0
-            # Refuser les niveaux si le swing cible n'offre pas au moins 1,5R.
-            if risk > 0 and reward > 0 and rr >= 1.5:
-                third = reward / 3.0
+                buffer = 0.25 * atr
+
                 if direction == "BULL":
-                    tps = [entry + third, entry + 2*third, target]
+                    stop = entry_low - buffer
+                    risk = entry_high - stop  # risque conservateur depuis le bord haut de la zone
+                    candidates = [
+                        float(s["price"]) for s in confirmed_swings(m30) + confirmed_swings(m5)
+                        if s["kind"] == "HIGH" and float(s["price"]) > entry_high
+                    ]
+                    endpoint = float(fib5["endpoint"]["price"])
+                    if endpoint > entry_high:
+                        candidates.append(endpoint)
+                    candidates = sorted(set(candidates))
+                    fallback = [entry_high + risk * r for r in (1.5, 2.0, 3.0)]
                 else:
-                    tps = [entry - third, entry - 2*third, target]
-                plan = {"side": side, "entry": entry, "sl": stop, "tps": tps, "rr_final": rr}
-            else:
-                state = "CONFIRMATION TECHNIQUE — RR INSUFFISANT"
-                reason += f" Le swing cible ne donne que {rr:.2f}R; aucun plan chiffré proposé."
-                side = None
+                    stop = entry_high + buffer
+                    risk = stop - entry_low
+                    candidates = [
+                        float(s["price"]) for s in confirmed_swings(m30) + confirmed_swings(m5)
+                        if s["kind"] == "LOW" and float(s["price"]) < entry_low
+                    ]
+                    endpoint = float(fib5["endpoint"]["price"])
+                    if endpoint < entry_low:
+                        candidates.append(endpoint)
+                    candidates = sorted(set(candidates), reverse=True)
+                    fallback = [entry_low - risk * r for r in (1.5, 2.0, 3.0)]
+
+                # Les niveaux structurels sont prioritaires; les objectifs R complètent
+                # uniquement les niveaux manquants pour conserver TP1 / TP2 / TP3.
+                tps = []
+                for target_level in candidates:
+                    if not tps or abs(target_level - tps[-1]) > atr * 0.20:
+                        tps.append(target_level)
+                    if len(tps) == 3:
+                        break
+                for target_level in fallback:
+                    if len(tps) >= 3:
+                        break
+                    if not tps or all(abs(target_level - existing) > atr * 0.20 for existing in tps):
+                        tps.append(target_level)
+
+                if direction == "BULL":
+                    rr_final = (tps[-1] - entry_high) / risk if risk > 0 else 0.0
+                else:
+                    rr_final = (entry_low - tps[-1]) / risk if risk > 0 else 0.0
+
+                if risk > 0 and len(tps) == 3 and rr_final >= 1.5:
+                    plan = {
+                        "side": side, "entry_low": entry_low, "entry_high": entry_high,
+                        "sl": stop, "tps": tps, "rr_final": rr_final,
+                        "risk_per_unit": risk,
+                    }
+                    reason += " Zone d'entrée = retracement Fibonacci 50–61,8 %; objectifs prioritaires sur les swings confirmés."
+                else:
+                    state = "CONFIRMATION TECHNIQUE — PLAN INCOMPLET"
+                    reason += " Les niveaux structurels ne permettent pas de construire trois objectifs avec un RR final d'au moins 1,5; aucun plan complet proposé."
+                    side = None
 
     return {"context": context, "state": state, "side": side, "reason": reason,
             "price": price, "fib30": fib30, "fib5": fib5, "bos5": bos5,
@@ -413,8 +456,18 @@ def make_chart(df: pd.DataFrame, symbol: str, timeframe: str, analysis: dict[str
     # Plan chiffré uniquement lorsque l'analyse a confirmé un setup avec RR suffisant.
     plan = analysis.get("plan") if timeframe == "M5" else None
     if plan:
+        fig.add_hrect(
+            y0=plan["entry_low"], y1=plan["entry_high"],
+            fillcolor="rgba(244,177,55,0.28)",
+            line=dict(color="rgba(230,157,36,0.95)", width=1.6),
+            row=1, col=1,
+        )
+        _add_chart_label(
+            fig, view.time.iloc[-1], (plan["entry_low"] + plan["entry_high"]) / 2,
+            f"ZONE D'ENTRÉE  {_fmt(plan['entry_low'], symbol)} – {_fmt(plan['entry_high'], symbol)}",
+            "#ffd37b", size=11,
+        )
         plan_levels = [
-            ("ENTRÉE", plan["entry"], "#f4f0e8"),
             ("STOP-LOSS", plan["sl"], "#f06470"),
             ("TP1", plan["tps"][0], "#70d69b"),
             ("TP2", plan["tps"][1], "#70d69b"),
@@ -543,7 +596,7 @@ def build_email_report(oanda_token: str) -> tuple[EmailMessage, dict[str, Any]]:
                 html_parts.append(f"<p><b>BOS M5 récent :</b> {a['bos5']}</p>")
             if a.get("plan"):
                 p = a["plan"]
-                html_parts.append(f"<p><b>Plan indicatif {p['side']}</b><br>Entrée : {_fmt(p['entry'], label)} | SL : {_fmt(p['sl'], label)}<br>TP1 : {_fmt(p['tps'][0], label)} | TP2 : {_fmt(p['tps'][1], label)} | TP3 : {_fmt(p['tps'][2], label)}<br>RR jusqu'au TP3 : 1:{p['rr_final']:.2f}</p>")
+                html_parts.append(f"<p><b>Plan conditionnel {p['side']}</b><br>Zone d'entrée : {_fmt(p['entry_low'], label)} à {_fmt(p['entry_high'], label)}<br>SL : {_fmt(p['sl'], label)}<br>TP1 : {_fmt(p['tps'][0], label)} | TP2 : {_fmt(p['tps'][1], label)} | TP3 : {_fmt(p['tps'][2], label)}<br>RR estimé jusqu'au TP3 : 1:{p['rr_final']:.2f}</p>")
             else:
                 html_parts.append("<p><b>Aucun plan chiffré :</b> attendre une configuration répondant aux critères.</p>")
             for tf, frame in (("M30", m30), ("M5", m5)):
