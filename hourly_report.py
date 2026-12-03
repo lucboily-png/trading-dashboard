@@ -88,7 +88,7 @@ def _price(value: Any, symbol: str) -> str:
 def _market_payload(df: pd.DataFrame, symbol: str, timeframe: str) -> dict[str, Any]:
     # Séries compactes, clôturées uniquement; l'IA voit les chandelles récentes,
     # les moyennes et l'ATR sans recevoir un historique inutilement volumineux.
-    tail = df.tail(100).copy()
+    tail = df.tail(70).copy()
     candles = []
     for row in tail.itertuples(index=False):
         candles.append({
@@ -171,22 +171,28 @@ def analyze_with_ai(client: OpenAI, symbol: str, m30: pd.DataFrame, m5: pd.DataF
         "M5": _market_payload(m5, symbol, "M5"),
     }
     instructions = """
-Tu es un analyste technique discrétionnaire expérimenté. Analyse les données OHLC réelles
-fournies pour produire une lecture du marché AU MOMENT DE LA DERNIÈRE CHANDELLE CLÔTURÉE.
-Ne suis aucun système d'entrée prédéfini et n'impose pas de règles fixes Fibonacci, BOS ou FVG.
-Utilise ton jugement : tendance, structure (sommets/creux), impulsion, volatilité, zones
-d'offre/demande, supports/résistances, liquidité, gaps/FVG ou retracements seulement s'ils
-sont réellement pertinents. M30 donne le contexte et M5 affine le timing.
-Présente TOUJOURS un scénario haussier et un scénario baissier. Un scénario peut être invalide
-ou non exploitable actuellement. Ne force jamais un trade. Une entrée est une ZONE conditionnelle,
-pas une invitation à entrer au marché. Les SL et objectifs doivent être cohérents avec la structure
-et les prix observés. Les cibles doivent être ordonnées dans le sens du scénario (maximum 3).
-Si le marché est brouillon, indique NEUTRE et explique pourquoi.
-N'invente jamais de prix, d'indicateurs, d'événements ou de données absentes. Tous les niveaux
-numériques doivent être plausibles et proches des chandelles fournies. Si tu ne peux pas justifier
-un niveau avec la structure visible, laisse les champs de prix à null et explique le déclencheur.
-Les chandelles sont fournies de la plus ancienne à la plus récente; la dernière est clôturée.
-Réponds uniquement avec le JSON conforme au schéma demandé, en français.
+Tu es un analyste technique discrétionnaire. Analyse les données OHLC réelles à la dernière
+chandelle clôturée. M30 donne le contexte; M5 affine le timing. Utilise ton jugement sur la
+structure, tendance, momentum, supports/résistances et zones d'offre/demande. N'impose aucune
+règle fixe Fibonacci, BOS ou FVG; mentionne ces éléments seulement s'ils sont réellement utiles.
+
+RAPPORT TRÈS CONCIS :
+- summary : 1 phrase, maximum 22 mots.
+- structure : 1 phrase, maximum 18 mots.
+- momentum : 1 phrase, maximum 18 mots.
+- watch_for : 1 phrase, maximum 22 mots.
+- market_state : courte étiquette, 2 à 5 mots.
+- trigger et invalidation de chaque scénario : maximum 22 mots chacun.
+Évite les répétitions entre ces champs. Ne répète pas les prix dans le texte s'ils figurent déjà
+comme niveaux chiffrés. Va droit au but.
+
+Présente toujours un scénario haussier et un baissier; l'un ou les deux peuvent être non exploitables.
+Ne force jamais un trade. Toute entrée est une zone conditionnelle, jamais une entrée au marché.
+SL et maximum 3 TP doivent être cohérents avec la structure observée et ordonnés dans le sens du
+scénario. Si le marché est brouillon, indique NEUTRE. N'invente aucun prix ni indicateur. Si un
+niveau n'est pas justifiable, utilise null et explique brièvement la condition à attendre.
+Les chandelles sont de la plus ancienne à la plus récente; la dernière est clôturée.
+Réponds uniquement avec le JSON conforme au schéma, en français.
 """
     try:
         response = client.responses.create(
@@ -196,6 +202,12 @@ Réponds uniquement avec le JSON conforme au schéma demandé, en français.
             text={"format": {"type": "json_schema", "name": "market_analysis", "strict": True, "schema": ANALYSIS_SCHEMA}},
         )
         result = json.loads(response.output_text)
+        usage = getattr(response, "usage", None)
+        if usage is not None:
+            LOG.info("Tokens OpenAI %s | entrée=%s | sortie=%s | total=%s",
+                     symbol, getattr(usage, "input_tokens", "?"),
+                     getattr(usage, "output_tokens", "?"),
+                     getattr(usage, "total_tokens", "?"))
         _validate_analysis(result, symbol)
         return result
     except Exception as exc:
@@ -344,11 +356,10 @@ def build_email_report(oanda_token: str, openai_key: str) -> tuple[EmailMessage,
             analyses[label] = analysis
             html_parts.append(
                 f"<hr><h2>{label} — Biais : {analysis['bias']}</h2>"
-                f"<p><b>État du marché :</b> {analysis['market_state']}<br>"
-                f"<b>Prix de la dernière clôture M5 :</b> {_price(current, label)}<br>"
+                f"<p><b>État :</b> {analysis['market_state']} &nbsp;|&nbsp; "
+                f"<b>Clôture M5 :</b> {_price(current, label)}<br>"
                 f"<b>Lecture :</b> {analysis['summary']}<br>"
-                f"<b>Structure :</b> {analysis['structure']}<br>"
-                f"<b>Momentum :</b> {analysis['momentum']}<br>"
+                f"<b>Structure / momentum :</b> {analysis['structure']} {analysis['momentum']}<br>"
                 f"<b>À surveiller :</b> {analysis['watch_for']}</p>"
                 + _scenario_html("haussier", analysis["bullish"], label)
                 + _scenario_html("baissier", analysis["bearish"], label)
