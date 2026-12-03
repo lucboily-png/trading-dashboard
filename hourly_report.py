@@ -188,15 +188,26 @@ un niveau avec la structure visible, laisse les champs de prix à null et expliq
 Les chandelles sont fournies de la plus ancienne à la plus récente; la dernière est clôturée.
 Réponds uniquement avec le JSON conforme au schéma demandé, en français.
 """
-    response = client.responses.create(
-        model=MODEL,
-        instructions=instructions,
-        input=json.dumps(payload, ensure_ascii=False),
-        text={"format": {"type": "json_schema", "name": "market_analysis", "strict": True, "schema": ANALYSIS_SCHEMA}},
-    )
-    result = json.loads(response.output_text)
-    _validate_analysis(result, symbol)
-    return result
+    try:
+        response = client.responses.create(
+            model=MODEL,
+            instructions=instructions,
+            input=json.dumps(payload, ensure_ascii=False),
+            text={"format": {"type": "json_schema", "name": "market_analysis", "strict": True, "schema": ANALYSIS_SCHEMA}},
+        )
+        result = json.loads(response.output_text)
+        _validate_analysis(result, symbol)
+        return result
+    except Exception as exc:
+        LOG.exception("ERREUR OPENAI pour %s | modèle=%s | type=%s | détails=%s",
+                      symbol, MODEL, type(exc).__name__, str(exc))
+        if hasattr(exc, "status_code"):
+            LOG.error("OpenAI HTTP status : %s", getattr(exc, "status_code", None))
+        if hasattr(exc, "code"):
+            LOG.error("OpenAI code : %s", getattr(exc, "code", None))
+        if hasattr(exc, "param"):
+            LOG.error("OpenAI paramètre : %s", getattr(exc, "param", None))
+        raise
 
 
 def _validate_analysis(a: dict[str, Any], symbol: str) -> None:
