@@ -2,7 +2,7 @@ name: Rapport de trading horaire
 
 on:
   schedule:
-    - cron: "0 6-23 * * *"
+    - cron: "05 6-23 * * *"
       timezone: "America/Toronto"
   workflow_dispatch:
 
