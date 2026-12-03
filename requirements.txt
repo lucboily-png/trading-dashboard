@@ -6,3 +6,4 @@ oandapyV20
 streamlit_autorefresh
 six
 kaleido>=1.0.0
+openai
