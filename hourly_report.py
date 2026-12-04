@@ -274,107 +274,105 @@ def _validate_analysis(a: dict[str, Any], symbol: str) -> None:
 
 def make_chart(df: pd.DataFrame, symbol: str, timeframe: str,
                analysis: dict[str, Any], current_price: float) -> bytes:
+    """Graphique décisionnel : chandelles à gauche, plans lisibles à droite."""
     view = df.tail(100).copy()
+    if view.empty:
+        raise ValueError("Aucune chandelle disponible pour le graphique.")
+
     fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
                         row_heights=[0.84, 0.16], vertical_spacing=0.025)
     fig.add_trace(go.Candlestick(
         x=view.time, open=view.open, high=view.high, low=view.low, close=view.close,
-        name="Chandelles OANDA",
-        increasing_line_color="#159b62", decreasing_line_color="#e34f5f",
-        increasing_fillcolor="#159b62", decreasing_fillcolor="#e34f5f",
+        name="Chandelles OANDA", increasing_line_color="#159b62",
+        decreasing_line_color="#e34f5f", increasing_fillcolor="#159b62",
+        decreasing_fillcolor="#e34f5f",
     ), row=1, col=1)
     fig.add_trace(go.Scatter(x=view.time, y=view.EMA20, name="EMA20",
-                             line=dict(color="#d7ad48", width=1.2)), row=1, col=1)
+                             line=dict(color="#d7ad48", width=1.4)), row=1, col=1)
     fig.add_trace(go.Scatter(x=view.time, y=view.EMA50, name="EMA50",
-                             line=dict(color="#4c9ed9", width=1.2)), row=1, col=1)
+                             line=dict(color="#4c9ed9", width=1.4)), row=1, col=1)
     fig.add_trace(go.Bar(x=view.time, y=view.volume, name="Volume",
                          marker_color="rgba(125,153,185,0.42)"), row=2, col=1)
 
-    for zone in analysis.get("supports", [])[:3]:
-        fig.add_hrect(y0=zone["low"], y1=zone["high"], fillcolor="rgba(44,132,219,0.20)",
-                      line=dict(color="rgba(75,157,238,0.8)", width=1), row=1, col=1)
-        fig.add_annotation(x=view.time.iloc[-1], y=(zone["low"] + zone["high"]) / 2,
-                           text=zone["label"] or "SUPPORT", showarrow=False, xanchor="left",
-                           font=dict(color="#17609a", size=10), bgcolor="rgba(225,241,255,0.9)",
-                           row=1, col=1)
-    for zone in analysis.get("resistances", [])[:3]:
-        fig.add_hrect(y0=zone["low"], y1=zone["high"], fillcolor="rgba(225,76,91,0.16)",
-                      line=dict(color="rgba(236,105,116,0.8)", width=1), row=1, col=1)
-        fig.add_annotation(x=view.time.iloc[-1], y=(zone["low"] + zone["high"]) / 2,
-                           text=zone["label"] or "RÉSISTANCE", showarrow=False, xanchor="left",
-                           font=dict(color="#9b2834", size=10), bgcolor="rgba(255,232,234,0.92)",
-                           row=1, col=1)
+    candle_low, candle_high = float(view.low.min()), float(view.high.max())
+    span = max(candle_high - candle_low, abs(float(view.close.iloc[-1])) * 0.002)
+    visible_low, visible_high = candle_low - span * 0.12, candle_high + span * 0.12
 
-    # Les scénarios chiffrés sont visibles sur M30 ET M5, pas seulement dans le courriel.
-    # Les plans restent conditionnels : les niveaux ne signifient jamais une entrée immédiate.
-    sidebar = []
+    # Zones utiles uniquement si elles croisent la fenêtre de prix affichée.
+    for zone in analysis.get("supports", [])[:3]:
+        lo, hi = sorted((float(zone["low"]), float(zone["high"])))
+        if hi >= visible_low and lo <= visible_high:
+            fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(44,132,219,0.15)",
+                          line=dict(color="rgba(75,157,238,0.75)", width=1), row=1, col=1)
+    for zone in analysis.get("resistances", [])[:3]:
+        lo, hi = sorted((float(zone["low"]), float(zone["high"])))
+        if hi >= visible_low and lo <= visible_high:
+            fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(225,76,91,0.13)",
+                          line=dict(color="rgba(236,105,116,0.75)", width=1), row=1, col=1)
+
+    panel = [f"<b>{symbol} — {timeframe}</b>", f"<b>BIAIS : {analysis['bias']}</b>",
+             f"Prix : {_price(current_price, symbol)}", "<br><b>SCÉNARIO HAUSSIER</b>"]
+    any_valid = False
+    colors = {"SL": "#d83d50", "TP1": "#159b62", "TP2": "#087443"}
     for key, label, color, fill in (
-        ("bullish", "ACHAT", "#118653", "rgba(21,155,98,0.14)"),
-        ("bearish", "VENTE", "#d94b5b", "rgba(227,79,95,0.13)"),
+        ("bullish", "ACHAT", "#118653", "rgba(21,155,98,0.16)"),
+        ("bearish", "VENTE", "#d94b5b", "rgba(227,79,95,0.15)"),
     ):
         scenario = analysis[key]
-        if not scenario["valid"]:
-            sidebar.append(f"{label} : EN ATTENTE\n{scenario['trigger']}\nInvalidation : {scenario['invalidation']}")
+        if key == "bearish":
+            panel.append("<br><b>SCÉNARIO BAISSIER</b>")
+        if not scenario.get("valid"):
+            panel.append(f"<b>{label} : EN ATTENTE</b><br>{scenario.get('trigger', 'Attendre confirmation')}<br>"
+                         f"<i>Invalidation :</i> {scenario.get('invalidation', '—')}")
             continue
-        lo, hi = float(scenario["entry_low"]), float(scenario["entry_high"])
+        lo, hi = sorted((float(scenario["entry_low"]), float(scenario["entry_high"])))
         stop = float(scenario["stop"])
-        targets = [float(v) for v in scenario["targets"][:2]]
+        targets = [float(x) for x in scenario["targets"][:2]]
+        any_valid = True
         fig.add_hrect(y0=lo, y1=hi, fillcolor=fill,
-                      line=dict(color=color, width=1.8), row=1, col=1)
-        # Niveaux horizontaux distincts pour l'entrée, le stop et les deux objectifs.
-        levels = [("SL", stop, "#df4054", "dash"),
-                  ("TP1", targets[0], "#159b62", "dash"),
-                  ("TP2", targets[1], "#087443", "dot")]
-        for name, value, level_color, dash in levels:
-            fig.add_hline(y=value, line_dash=dash, line_color=level_color,
-                          line_width=1.7, row=1, col=1)
-            fig.add_annotation(x=view.time.iloc[-1], y=value,
-                               text=f"{label} {name} {_price(value, symbol)}",
-                               showarrow=False, xanchor="left",
-                               font=dict(color=level_color, size=10),
-                               bgcolor="rgba(255,255,255,0.94)", row=1, col=1)
-        fig.add_annotation(x=view.time.iloc[-1], y=(lo + hi) / 2,
-                           text=f"{label} CONDITIONNEL {_price(lo, symbol)} – {_price(hi, symbol)}",
-                           showarrow=False, xanchor="left",
-                           font=dict(color=color, size=10),
-                           bgcolor="rgba(255,255,255,0.96)", row=1, col=1)
-        sidebar.append(
-            f"{label} CONDITIONNEL\nEntrée : {_price(lo, symbol)} – {_price(hi, symbol)}\n"
-            f"SL : {_price(stop, symbol)}\nTP1 : {_price(targets[0], symbol)}\n"
-            f"TP2 : {_price(targets[1], symbol)}\nDéclencheur : {scenario['trigger']}\n"
-            f"Invalidation : {scenario['invalidation']}"
+                      line=dict(color=color, width=2), row=1, col=1)
+        for name, value in (("SL", stop), ("TP1", targets[0]), ("TP2", targets[1])):
+            fig.add_hline(y=value, line_color=colors[name], line_width=1.8,
+                          line_dash="dot" if name == "TP2" else "dash", row=1, col=1)
+        panel.append(
+            f"<b>{label} — ENTRÉE CONDITIONNELLE</b><br>"
+            f"<b>Entrée :</b> {_price(lo, symbol)} – {_price(hi, symbol)}<br>"
+            f"<b>SL :</b> <span style='color:#d83d50'>{_price(stop, symbol)}</span><br>"
+            f"<b>TP1 :</b> <span style='color:#159b62'>{_price(targets[0], symbol)}</span><br>"
+            f"<b>TP2 :</b> <span style='color:#087443'>{_price(targets[1], symbol)}</span><br>"
+            f"<b>Confirmation :</b> {scenario['trigger']}<br>"
+            f"<b>Invalidation :</b> {scenario['invalidation']}"
         )
-
-    has_valid_plan = any(analysis[k]["valid"] for k in ("bullish", "bearish"))
-    decision_header = ("PLANS CONDITIONNELS — AUCUNE ENTRÉE AU MARCHÉ" if has_valid_plan
-                       else "PAS D'ENTRÉE ICI — ATTENDRE LA CONFIRMATION")
-    decision_text = decision_header + "\n\n" + "\n\n".join(sidebar)
-    fig.add_annotation(
-        x=1.025, y=0.98, xref="paper", yref="paper", xanchor="left", yanchor="top",
-        text=decision_text, showarrow=False, align="left",
-        font=dict(family="Arial", size=11, color="#17263a"),
-        bgcolor="rgba(248,250,253,0.98)", bordercolor="#9aaabd", borderwidth=1,
-        borderpad=9,
-    )
+    panel.append("<br><b>Entrées conditionnelles seulement — aucun ordre automatique.</b>" if any_valid
+                 else "<br><b>PAS D'ENTRÉE ICI</b><br>Attendre la confirmation.")
 
     fig.add_hline(y=current_price, line_dash="dot", line_color="#26384d",
-                  opacity=0.65, line_width=1, row=1, col=1)
+                  opacity=0.65, line_width=1.2, row=1, col=1)
+    fig.update_xaxes(domain=[0.0, 0.76], rangeslider_visible=False)
     fig.update_layout(
-        template="plotly_white", height=900, width=1700,
+        template="plotly_white", height=900, width=1800,
         title=dict(text=f"<b>{symbol} — {timeframe}</b> | Biais IA : {analysis['bias']} | Prix : {_price(current_price, symbol)}",
                    x=0.02, xanchor="left", font=dict(size=19, color="#17263a")),
-        margin=dict(l=45, r=430, t=80, b=45), xaxis_rangeslider_visible=False,
+        margin=dict(l=45, r=35, t=80, b=45),
         legend=dict(orientation="h", y=1.02, x=0.01, font=dict(size=10)),
         paper_bgcolor="#f7f9fc", plot_bgcolor="#ffffff",
         font=dict(family="Arial", color="#17263a"), hovermode="x unified",
     )
-    fig.update_yaxes(side="right", gridcolor="rgba(80,105,135,0.13)", zeroline=False, row=1, col=1)
-    fig.update_yaxes(gridcolor="rgba(80,105,135,0.10)", row=2, col=1, title_text="Volume")
-    fig.update_xaxes(showgrid=True, gridcolor="rgba(80,105,135,0.10)", rangeslider_visible=False)
+    fig.add_annotation(x=0.785, y=0.96, xref="paper", yref="paper",
+                       xanchor="left", yanchor="top", text="<br>".join(panel),
+                       showarrow=False, align="left",
+                       font=dict(family="Arial", size=12, color="#17263a"),
+                       bgcolor="rgba(248,250,253,0.99)", bordercolor="#9aaabd",
+                       borderwidth=1, borderpad=12)
+    fig.update_yaxes(side="right", gridcolor="rgba(80,105,135,0.13)",
+                     zeroline=False, row=1, col=1)
+    fig.update_yaxes(gridcolor="rgba(80,105,135,0.10)", row=2, col=1,
+                     title_text="Volume")
+    fig.update_xaxes(showgrid=True, gridcolor="rgba(80,105,135,0.10)",
+                     rangeslider_visible=False)
     out = BytesIO()
-    fig.write_image(out, format="png", width=1700, height=900, scale=1)
+    fig.write_image(out, format="png", width=1800, height=900, scale=1)
     return out.getvalue()
-
 
 def _scenario_html(label: str, scenario: dict[str, Any], symbol: str) -> str:
     if not scenario["valid"]:
