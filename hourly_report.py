@@ -163,6 +163,85 @@ ANALYSIS_SCHEMA = {
 }
 
 
+
+def _technical_zones(df: pd.DataFrame, symbol: str, left: int = 3, right: int = 3) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Détecte pivots confirmés et regroupe les niveaux proches en zones."""
+    data = df.tail(120).reset_index(drop=True).copy()
+    atr_series = data["ATR14"].dropna()
+    atr = float(atr_series.iloc[-1]) if not atr_series.empty else float(data.close.iloc[-1]) * 0.002
+    tolerance = max(atr * 0.28, float(data.close.iloc[-1]) * (0.0005 if symbol == "SPX500" else 0.00035))
+    highs, lows = [], []
+    for i in range(left, len(data) - right):
+        h = float(data.high.iloc[i]); l = float(data.low.iloc[i])
+        if h >= float(data.high.iloc[i-left:i+right+1].max()):
+            highs.append((h, i))
+        if l <= float(data.low.iloc[i-left:i+right+1].min()):
+            lows.append((l, i))
+
+    def cluster(points: list[tuple[float, int]], kind: str) -> list[dict[str, Any]]:
+        groups: list[list[tuple[float, int]]] = []
+        for point in sorted(points, key=lambda x: x[0]):
+            if not groups or abs(point[0] - sum(x[0] for x in groups[-1]) / len(groups[-1])) > tolerance:
+                groups.append([point])
+            else:
+                groups[-1].append(point)
+        zones=[]
+        for group in groups:
+            if len(group) < 1: continue
+            vals=[x[0] for x in group]
+            mid=sum(vals)/len(vals)
+            zones.append({"low": mid-tolerance*0.35, "high": mid+tolerance*0.35,
+                          "label": f"{kind} — {len(group)} réaction(s)", "mid": mid,
+                          "touches": len(group), "last_index": max(x[1] for x in group)})
+        return zones
+
+    price=float(data.close.iloc[-1])
+    supports=[z for z in cluster(lows, "Support") if z["mid"] < price]
+    resistances=[z for z in cluster(highs, "Résistance") if z["mid"] > price]
+    supports=sorted(supports, key=lambda z: (abs(price-z["mid"]), -z["last_index"]))[:4]
+    resistances=sorted(resistances, key=lambda z: (abs(price-z["mid"]), -z["last_index"]))[:4]
+    return supports, resistances, cluster(lows, "Creux"), cluster(highs, "Sommet")
+
+def _build_price_plans(m30: pd.DataFrame, m5: pd.DataFrame, symbol: str) -> dict[str, Any]:
+    """Construit les plans à partir des pivots OANDA; aucun prix demandé à l'IA."""
+    supports, resistances, _, _ = _technical_zones(m30, symbol)
+    price=float(m5.close.iloc[-1])
+    atr_values=m5.ATR14.dropna()
+    atr=float(atr_values.iloc[-1]) if not atr_values.empty else price*0.001
+    m5_supports, m5_resistances, _, _ = _technical_zones(m5, symbol)
+    # Priorité aux zones M30; les pivots M5 servent de niveaux secondaires proches.
+    supports=sorted(supports + [z for z in m5_supports if all(abs(z["mid"]-q["mid"])>atr*0.35 for q in supports)], key=lambda z: abs(price-z["mid"]))[:4]
+    resistances=sorted(resistances + [z for z in m5_resistances if all(abs(z["mid"]-q["mid"])>atr*0.35 for q in resistances)], key=lambda z: abs(price-z["mid"]))[:4]
+
+    def pending(trigger: str, invalidation: str) -> dict[str, Any]:
+        return {"valid":False,"trigger":trigger,"entry_low":None,"entry_high":None,"stop":None,"targets":[],"invalidation":invalidation}
+
+    bull=pending("Attendre un retour dans une zone de support puis un rejet haussier confirmé en M5.", "Clôture M30 sous le support retenu.")
+    bear=pending("Attendre un retour dans une zone de résistance puis un rejet baissier confirmé en M5.", "Clôture M30 au-dessus de la résistance retenue.")
+
+    # Achat : le prix doit revenir suffisamment près d'un support; objectifs = résistances
+    # confirmées au-dessus de la zone. On ne poursuit pas le prix lorsqu'il est éloigné.
+    below=[z for z in supports if z["mid"] < price]
+    above=[z for z in resistances if z["mid"] > price]
+    if below and len(above)>=2:
+        z=below[0]; lo=float(z["low"]); hi=float(z["high"]); stop=lo-atr*0.35
+        tps=[float(x["low"]) for x in above if x["low"]>hi]
+        if len(tps)>=2 and tps[0]>hi and (tps[0]-hi)/max(hi-stop,1e-9)>=1.0:
+            bull={"valid":True,"trigger":"Retour dans la zone puis rejet haussier et clôture M5 au-dessus du dernier sommet local.","entry_low":lo,"entry_high":hi,"stop":stop,"targets":tps[:2],"invalidation":f"Clôture M30 sous {_price(stop,symbol)}."}
+
+    # Vente : miroir exact, seulement si le prix est proche d'une résistance.
+    above_near=[z for z in resistances if z["mid"]>price]
+    below_targets=[z for z in supports if z["high"]<price]
+    if above_near and len(below_targets)>=2:
+        z=above_near[0]; lo=float(z["low"]); hi=float(z["high"]); stop=hi+atr*0.35
+        tps=[float(x["high"]) for x in below_targets if x["high"]<lo]
+        if len(tps)>=2 and tps[0]<lo and (lo-tps[0])/max(stop-hi,1e-9)>=1.0:
+            bear={"valid":True,"trigger":"Retour dans la zone puis rejet baissier et clôture M5 sous le dernier creux local.","entry_low":lo,"entry_high":hi,"stop":stop,"targets":tps[:2],"invalidation":f"Clôture M30 au-dessus de {_price(stop,symbol)}."}
+
+    return {"bullish":bull,"bearish":bear,
+            "supports":[{"low":z["low"],"high":z["high"],"label":z["label"]} for z in supports[:3]],
+            "resistances":[{"low":z["low"],"high":z["high"],"label":z["label"]} for z in resistances[:3]]}
+
 def analyze_with_ai(client: OpenAI, symbol: str, m30: pd.DataFrame, m5: pd.DataFrame) -> dict[str, Any]:
     payload = {
         "instrument": symbol,
@@ -186,26 +265,13 @@ RAPPORT TRÈS CONCIS :
 Évite les répétitions entre ces champs. Ne répète pas les prix dans le texte s'ils figurent déjà
 comme niveaux chiffrés. Va droit au but.
 
-OBLIGATION D'AIDE À LA DÉCISION :
-Pour CHAQUE instrument, construis un scénario haussier ET un scénario baissier.
-Pour chaque scénario exploitable, fournis obligatoirement une zone d'entrée chiffrée,
-un SL chiffré, TP1 et TP2 chiffrés (exactement deux objectifs), tous ancrés sur les
-plus récents swings, supports/résistances ou zones réellement visibles dans les OHLC.
-Le plan est CONDITIONNEL : décris précisément la confirmation attendue (clôture/rejet/retest)
-avant l'entrée. Ne présente jamais le prix courant comme une entrée automatique.
-
-RÈGLES DE COHÉRENCE :
-- HAUSSIER : SL sous la zone d'entrée; TP1 au-dessus de l'entrée; TP2 au-dessus de TP1.
-- BAISSIER : SL au-dessus de la zone d'entrée; TP1 sous l'entrée; TP2 sous TP1.
-- Choisis des niveaux réalistes et proches des structures récentes; pas de niveaux arbitraires.
-- Si les données ne permettent réellement pas de justifier un plan, valid=false et explique
-  la condition précise à attendre dans trigger. Ne fabrique surtout pas de chiffres.
-- valid=true signifie que TOUS les niveaux (entrée, SL, TP1, TP2) sont présents et cohérents.
-- Présente supports et résistances utiles, maximum 3 de chaque.
-
-Le graphique et le courriel doivent permettre de voir immédiatement : biais, zone d'entrée,
-SL, TP1, TP2, déclencheur et invalidation. Si aucun scénario n'est prêt, le dire explicitement :
-PAS D'ENTRÉE ICI — ATTENDRE LA CONFIRMATION.
+RÔLE DES NIVEAUX :
+Les niveaux d'entrée, SL, TP1, TP2, supports et résistances seront calculés séparément
+par le programme à partir des pivots confirmés OANDA. Ne tente pas de les inventer.
+Dans les objets bullish et bearish, retourne valid=false, entry_low=null, entry_high=null,
+stop=null, targets=[]; indique uniquement dans trigger la confirmation de marché à attendre,
+et dans invalidation la condition qui invaliderait le scénario. Les champs de niveaux seront
+remplacés par le calcul technique déterministe après ta réponse.
 
 RAPPORT TRÈS CONCIS :
 - summary : 1 phrase, maximum 22 mots.
@@ -272,106 +338,99 @@ def _validate_analysis(a: dict[str, Any], symbol: str) -> None:
             scenario["valid"] = False
 
 
+def _recent_swing_pair(df: pd.DataFrame, window: int = 70) -> tuple[tuple[int, float] | None, tuple[int, float] | None]:
+    """Retourne le dernier pivot bas et haut confirmés dans la fenêtre récente."""
+    d=df.tail(window).reset_index(drop=True)
+    pivots=[]
+    left=right=3
+    for i in range(left,len(d)-right):
+        h=float(d.high.iloc[i]); l=float(d.low.iloc[i])
+        if h>=float(d.high.iloc[i-left:i+right+1].max()): pivots.append((i,"H",h))
+        if l<=float(d.low.iloc[i-left:i+right+1].min()): pivots.append((i,"L",l))
+    highs=[(i,v) for i,k,v in pivots if k=="H"]
+    lows=[(i,v) for i,k,v in pivots if k=="L"]
+    return (lows[-1] if lows else None),(highs[-1] if highs else None)
+
 def make_chart(df: pd.DataFrame, symbol: str, timeframe: str,
                analysis: dict[str, Any], current_price: float) -> bytes:
-    """Graphique décisionnel : chandelles à gauche, plans lisibles à droite."""
-    view = df.tail(100).copy()
-    if view.empty:
-        raise ValueError("Aucune chandelle disponible pour le graphique.")
+    """Graphique décisionnel lisible : zones sur le prix, plans dans deux fiches séparées."""
+    view=df.tail(100).copy()
+    fig=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[0.84,0.16],vertical_spacing=0.025)
+    fig.add_trace(go.Candlestick(x=view.time,open=view.open,high=view.high,low=view.low,close=view.close,
+        name="OANDA",increasing_line_color="#16a36a",decreasing_line_color="#e34f5f",
+        increasing_fillcolor="#16a36a",decreasing_fillcolor="#e34f5f"),row=1,col=1)
+    fig.add_trace(go.Scatter(x=view.time,y=view.EMA20,name="EMA20",line=dict(color="#d6aa45",width=1.3)),row=1,col=1)
+    fig.add_trace(go.Scatter(x=view.time,y=view.EMA50,name="EMA50",line=dict(color="#4c9ed9",width=1.3)),row=1,col=1)
+    fig.add_trace(go.Bar(x=view.time,y=view.volume,name="Volume",marker_color="rgba(125,153,185,.4)"),row=2,col=1)
 
-    fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
-                        row_heights=[0.84, 0.16], vertical_spacing=0.025)
-    fig.add_trace(go.Candlestick(
-        x=view.time, open=view.open, high=view.high, low=view.low, close=view.close,
-        name="Chandelles OANDA", increasing_line_color="#159b62",
-        decreasing_line_color="#e34f5f", increasing_fillcolor="#159b62",
-        decreasing_fillcolor="#e34f5f",
-    ), row=1, col=1)
-    fig.add_trace(go.Scatter(x=view.time, y=view.EMA20, name="EMA20",
-                             line=dict(color="#d7ad48", width=1.4)), row=1, col=1)
-    fig.add_trace(go.Scatter(x=view.time, y=view.EMA50, name="EMA50",
-                             line=dict(color="#4c9ed9", width=1.4)), row=1, col=1)
-    fig.add_trace(go.Bar(x=view.time, y=view.volume, name="Volume",
-                         marker_color="rgba(125,153,185,0.42)"), row=2, col=1)
+    # Afficher uniquement les zones techniques proches du prix et dans la fenêtre visible.
+    low=float(view.low.min()); high=float(view.high.max()); span=max(high-low,abs(current_price)*.002)
+    for group,color in ((analysis.get("supports",[]),"rgba(55,145,225,.18)"),(analysis.get("resistances",[]),"rgba(225,75,90,.16)")):
+        for z in group:
+            zl,zh=sorted((float(z["low"]),float(z["high"])))
+            if zh>=low-span*.08 and zl<=high+span*.08:
+                fig.add_hrect(y0=zl,y1=zh,fillcolor=color,line=dict(color=color.replace('.18','.8').replace('.16','.8'),width=1),row=1,col=1)
+    fig.add_hline(y=current_price,line_dash="dot",line_color="#26384d",line_width=1,row=1,col=1)
 
-    candle_low, candle_high = float(view.low.min()), float(view.high.max())
-    span = max(candle_high - candle_low, abs(float(view.close.iloc[-1])) * 0.002)
-    visible_low, visible_high = candle_low - span * 0.12, candle_high + span * 0.12
+    # Dernier mouvement swing confirmé : Fibonacci simple 0 / 0.50 / 0.618 / 1.
+    swing_low,swing_high=_recent_swing_pair(view)
+    if swing_low and swing_high and swing_low[0] != swing_high[0]:
+        if swing_low[0] < swing_high[0]:
+            lo_val,hi_val=swing_low[1],swing_high[1]
+            fibs=[("0 (Haut)",hi_val),("0.50",hi_val-(hi_val-lo_val)*.50),
+                  ("0.618",hi_val-(hi_val-lo_val)*.618),("1 (Bas)",lo_val)]
+        else:
+            hi_val,lo_val=swing_high[1],swing_low[1]
+            fibs=[("0 (Bas)",lo_val),("0.50",lo_val+(hi_val-lo_val)*.50),
+                  ("0.618",lo_val+(hi_val-lo_val)*.618),("1 (Haut)",hi_val)]
+        for label,value in fibs:
+            fig.add_hline(y=value,line_color="rgba(39,105,177,.75)",line_dash="dash",line_width=1,row=1,col=1)
+            fig.add_annotation(x=view.time.iloc[-1],y=value,xref="x",yref="y",text=label,
+                showarrow=False,xanchor="left",font=dict(size=9,color="#174b83"),
+                bgcolor="rgba(255,255,255,.85)",row=1,col=1)
+        fig.add_annotation(x=view.time.iloc[swing_low[0]],y=swing_low[1],xref="x",yref="y",
+            text="Creux récent (Swing Low)",showarrow=True,arrowhead=2,ax=45,ay=35,
+            bgcolor="#e8f1ff",bordercolor="#245c9b",font=dict(size=10,color="#173f70"),row=1,col=1)
+        fig.add_annotation(x=view.time.iloc[swing_high[0]],y=swing_high[1],xref="x",yref="y",
+            text="Sommet récent (Swing High)",showarrow=True,arrowhead=2,ax=45,ay=-35,
+            bgcolor="#e8f1ff",bordercolor="#245c9b",font=dict(size=10,color="#173f70"),row=1,col=1)
 
-    # Zones utiles uniquement si elles croisent la fenêtre de prix affichée.
-    for zone in analysis.get("supports", [])[:3]:
-        lo, hi = sorted((float(zone["low"]), float(zone["high"])))
-        if hi >= visible_low and lo <= visible_high:
-            fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(44,132,219,0.15)",
-                          line=dict(color="rgba(75,157,238,0.75)", width=1), row=1, col=1)
-    for zone in analysis.get("resistances", [])[:3]:
-        lo, hi = sorted((float(zone["low"]), float(zone["high"])))
-        if hi >= visible_low and lo <= visible_high:
-            fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(225,76,91,0.13)",
-                          line=dict(color="rgba(236,105,116,0.75)", width=1), row=1, col=1)
+    cards=[]
+    for key,title,color,fill in (("bullish","SCÉNARIO HAUSSIER — ACHAT","#118653","rgba(21,155,98,.16)"),("bearish","SCÉNARIO BAISSIER — VENTE","#d94b5b","rgba(227,79,95,.15)")):
+        sc=analysis[key]
+        if sc.get("valid"):
+            lo,hi=sorted((float(sc["entry_low"]),float(sc["entry_high"])))
+            sl=float(sc["stop"]); tp1,tp2=[float(v) for v in sc["targets"][:2]]
+            fig.add_hrect(y0=lo,y1=hi,fillcolor=fill,line=dict(color=color,width=2),row=1,col=1)
+            for val,c,dash in ((sl,"#d83d50","dash"),(tp1,"#159b62","dash"),(tp2,"#087443","dot")):
+                fig.add_hline(y=val,line_color=c,line_width=1.7,line_dash=dash,row=1,col=1)
+            details=(f"<b>ENTRÉE :</b> {_price(lo,symbol)} – {_price(hi,symbol)}<br>"
+                     f"<b>SL :</b> <span style='color:#d83d50'>{_price(sl,symbol)}</span><br>"
+                     f"<b>TP1 :</b> <span style='color:#159b62'>{_price(tp1,symbol)}</span><br>"
+                     f"<b>TP2 :</b> <span style='color:#087443'>{_price(tp2,symbol)}</span><br>")
+            details+=f"<b>Confirmation :</b> {sc['trigger']}<br><b>Invalidation :</b> {sc['invalidation']}"
+        else:
+            details=f"<b>PAS D'ENTRÉE POUR LE MOMENT</b><br>{sc['trigger']}<br><b>Invalidation :</b> {sc['invalidation']}"
+        cards.append((title,color,details))
 
-    panel = [f"<b>{symbol} — {timeframe}</b>", f"<b>BIAIS : {analysis['bias']}</b>",
-             f"Prix : {_price(current_price, symbol)}", "<br><b>SCÉNARIO HAUSSIER</b>"]
-    any_valid = False
-    colors = {"SL": "#d83d50", "TP1": "#159b62", "TP2": "#087443"}
-    for key, label, color, fill in (
-        ("bullish", "ACHAT", "#118653", "rgba(21,155,98,0.16)"),
-        ("bearish", "VENTE", "#d94b5b", "rgba(227,79,95,0.15)"),
-    ):
-        scenario = analysis[key]
-        if key == "bearish":
-            panel.append("<br><b>SCÉNARIO BAISSIER</b>")
-        if not scenario.get("valid"):
-            panel.append(f"<b>{label} : EN ATTENTE</b><br>{scenario.get('trigger', 'Attendre confirmation')}<br>"
-                         f"<i>Invalidation :</i> {scenario.get('invalidation', '—')}")
-            continue
-        lo, hi = sorted((float(scenario["entry_low"]), float(scenario["entry_high"])))
-        stop = float(scenario["stop"])
-        targets = [float(x) for x in scenario["targets"][:2]]
-        any_valid = True
-        fig.add_hrect(y0=lo, y1=hi, fillcolor=fill,
-                      line=dict(color=color, width=2), row=1, col=1)
-        for name, value in (("SL", stop), ("TP1", targets[0]), ("TP2", targets[1])):
-            fig.add_hline(y=value, line_color=colors[name], line_width=1.8,
-                          line_dash="dot" if name == "TP2" else "dash", row=1, col=1)
-        panel.append(
-            f"<b>{label} — ENTRÉE CONDITIONNELLE</b><br>"
-            f"<b>Entrée :</b> {_price(lo, symbol)} – {_price(hi, symbol)}<br>"
-            f"<b>SL :</b> <span style='color:#d83d50'>{_price(stop, symbol)}</span><br>"
-            f"<b>TP1 :</b> <span style='color:#159b62'>{_price(targets[0], symbol)}</span><br>"
-            f"<b>TP2 :</b> <span style='color:#087443'>{_price(targets[1], symbol)}</span><br>"
-            f"<b>Confirmation :</b> {scenario['trigger']}<br>"
-            f"<b>Invalidation :</b> {scenario['invalidation']}"
-        )
-    panel.append("<br><b>Entrées conditionnelles seulement — aucun ordre automatique.</b>" if any_valid
-                 else "<br><b>PAS D'ENTRÉE ICI</b><br>Attendre la confirmation.")
-
-    fig.add_hline(y=current_price, line_dash="dot", line_color="#26384d",
-                  opacity=0.65, line_width=1.2, row=1, col=1)
-    fig.update_xaxes(domain=[0.0, 0.76], rangeslider_visible=False)
-    fig.update_layout(
-        template="plotly_white", height=900, width=1800,
-        title=dict(text=f"<b>{symbol} — {timeframe}</b> | Biais IA : {analysis['bias']} | Prix : {_price(current_price, symbol)}",
-                   x=0.02, xanchor="left", font=dict(size=19, color="#17263a")),
-        margin=dict(l=45, r=35, t=80, b=45),
-        legend=dict(orientation="h", y=1.02, x=0.01, font=dict(size=10)),
-        paper_bgcolor="#f7f9fc", plot_bgcolor="#ffffff",
-        font=dict(family="Arial", color="#17263a"), hovermode="x unified",
-    )
-    fig.add_annotation(x=0.785, y=0.96, xref="paper", yref="paper",
-                       xanchor="left", yanchor="top", text="<br>".join(panel),
-                       showarrow=False, align="left",
-                       font=dict(family="Arial", size=12, color="#17263a"),
-                       bgcolor="rgba(248,250,253,0.99)", bordercolor="#9aaabd",
-                       borderwidth=1, borderpad=12)
-    fig.update_yaxes(side="right", gridcolor="rgba(80,105,135,0.13)",
-                     zeroline=False, row=1, col=1)
-    fig.update_yaxes(gridcolor="rgba(80,105,135,0.10)", row=2, col=1,
-                     title_text="Volume")
-    fig.update_xaxes(showgrid=True, gridcolor="rgba(80,105,135,0.10)",
-                     rangeslider_visible=False)
-    out = BytesIO()
-    fig.write_image(out, format="png", width=1800, height=900, scale=1)
+    fig.update_xaxes(domain=[0,.76],rangeslider_visible=False,showgrid=True,gridcolor="rgba(80,105,135,.12)")
+    fig.update_yaxes(side="right",gridcolor="rgba(80,105,135,.12)",row=1,col=1)
+    fig.update_yaxes(gridcolor="rgba(80,105,135,.10)",title_text="Volume",row=2,col=1)
+    fig.update_layout(template="plotly_white",width=1800,height=950,
+        title=dict(text=f"<b>{symbol} — {timeframe}</b> | Biais : {analysis['bias']} | Dernière clôture : {_price(current_price,symbol)}",x=.02,xanchor="left",font=dict(size=20,color="#17263a")),
+        margin=dict(l=45,r=35,t=85,b=45),paper_bgcolor="#f7f9fc",plot_bgcolor="#fff",
+        font=dict(family="Arial",color="#17263a"),legend=dict(orientation="h",y=1.02,x=.01),hovermode="x unified")
+    # Deux cartes distinctes à droite; chaque plan reste lisible et autonome.
+    y_positions=[.92,.49]
+    for (title,color,details),y in zip(cards,y_positions):
+        fig.add_annotation(x=.785,y=y,xref="paper",yref="paper",xanchor="left",yanchor="top",
+            text=f"<b>{title}</b><br><br>{details}",showarrow=False,align="left",
+            font=dict(family="Arial",size=13,color="#17263a"),bgcolor="#ffffff",
+            bordercolor=color,borderwidth=2,borderpad=13)
+    fig.add_annotation(x=.785,y=.04,xref="paper",yref="paper",xanchor="left",yanchor="bottom",
+        text="Niveaux calculés sur les swings confirmés OANDA.<br>Entrées conditionnelles — aucun ordre automatique.",
+        showarrow=False,align="left",font=dict(size=10,color="#586779"))
+    out=BytesIO(); fig.write_image(out,format="png",width=1800,height=950,scale=1)
     return out.getvalue()
 
 def _scenario_html(label: str, scenario: dict[str, Any], symbol: str) -> str:
@@ -411,6 +470,10 @@ def build_email_report(oanda_token: str, openai_key: str) -> tuple[EmailMessage,
             m5 = fetch_candles(oanda, instrument, "M5")
             analysis = analyze_with_ai(ai, label, m30, m5)
             current = float(m5.iloc[-1].close)
+            # Les prix ne viennent plus des suppositions de l'IA : ils sont reconstruits
+            # depuis les pivots confirmés des chandelles OANDA M30/M5.
+            technical = _build_price_plans(m30, m5, label)
+            analysis.update(technical)
             analysis["_current_price"] = current
             _validate_analysis(analysis, label)
             analyses[label] = analysis
