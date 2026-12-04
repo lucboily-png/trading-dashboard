@@ -186,13 +186,36 @@ RAPPORT TRÈS CONCIS :
 Évite les répétitions entre ces champs. Ne répète pas les prix dans le texte s'ils figurent déjà
 comme niveaux chiffrés. Va droit au but.
 
-Présente toujours un scénario haussier et un baissier; l'un ou les deux peuvent être non exploitables.
-Ne force jamais un trade. Toute entrée est une zone conditionnelle, jamais une entrée au marché.
-SL et maximum 3 TP doivent être cohérents avec la structure observée et ordonnés dans le sens du
-scénario. Si le marché est brouillon, indique NEUTRE. N'invente aucun prix ni indicateur. Si un
-niveau n'est pas justifiable, utilise null et explique brièvement la condition à attendre.
-Les chandelles sont de la plus ancienne à la plus récente; la dernière est clôturée.
-Réponds uniquement avec le JSON conforme au schéma, en français.
+OBLIGATION D'AIDE À LA DÉCISION :
+Pour CHAQUE instrument, construis un scénario haussier ET un scénario baissier.
+Pour chaque scénario exploitable, fournis obligatoirement une zone d'entrée chiffrée,
+un SL chiffré, TP1 et TP2 chiffrés (exactement deux objectifs), tous ancrés sur les
+plus récents swings, supports/résistances ou zones réellement visibles dans les OHLC.
+Le plan est CONDITIONNEL : décris précisément la confirmation attendue (clôture/rejet/retest)
+avant l'entrée. Ne présente jamais le prix courant comme une entrée automatique.
+
+RÈGLES DE COHÉRENCE :
+- HAUSSIER : SL sous la zone d'entrée; TP1 au-dessus de l'entrée; TP2 au-dessus de TP1.
+- BAISSIER : SL au-dessus de la zone d'entrée; TP1 sous l'entrée; TP2 sous TP1.
+- Choisis des niveaux réalistes et proches des structures récentes; pas de niveaux arbitraires.
+- Si les données ne permettent réellement pas de justifier un plan, valid=false et explique
+  la condition précise à attendre dans trigger. Ne fabrique surtout pas de chiffres.
+- valid=true signifie que TOUS les niveaux (entrée, SL, TP1, TP2) sont présents et cohérents.
+- Présente supports et résistances utiles, maximum 3 de chaque.
+
+Le graphique et le courriel doivent permettre de voir immédiatement : biais, zone d'entrée,
+SL, TP1, TP2, déclencheur et invalidation. Si aucun scénario n'est prêt, le dire explicitement :
+PAS D'ENTRÉE ICI — ATTENDRE LA CONFIRMATION.
+
+RAPPORT TRÈS CONCIS :
+- summary : 1 phrase, maximum 22 mots.
+- structure : 1 phrase, maximum 18 mots.
+- momentum : 1 phrase, maximum 18 mots.
+- watch_for : 1 phrase, maximum 22 mots.
+- market_state : courte étiquette, 2 à 5 mots.
+- trigger et invalidation de chaque scénario : maximum 22 mots chacun.
+Évite les répétitions. N'invente aucun prix ni indicateur. Les chandelles sont de la plus
+ancienne à la plus récente; la dernière est clôturée. Réponds uniquement avec le JSON en français.
 """
     try:
         response = client.responses.create(
@@ -223,22 +246,30 @@ Réponds uniquement avec le JSON conforme au schéma, en français.
 
 
 def _validate_analysis(a: dict[str, Any], symbol: str) -> None:
-    # Garde-fous contre des niveaux inversés ou aberrants avant de dessiner le graphique.
+    """Écarte les plans incomplets ou dont la géométrie risque est incohérente."""
+    current = float(a.get("_current_price", 0) or 0)
     for side in ("bullish", "bearish"):
-        s = a[side]
-        if not s["valid"]:
+        scenario = a[side]
+        if not scenario["valid"]:
             continue
-        lo, hi, stop = s["entry_low"], s["entry_high"], s["stop"]
-        targets = s["targets"]
-        if lo is None or hi is None or stop is None or lo > hi or not targets:
-            s["valid"] = False
+        lo, hi, stop = scenario["entry_low"], scenario["entry_high"], scenario["stop"]
+        targets = scenario["targets"]
+        if lo is None or hi is None or stop is None or lo > hi or len(targets) < 2:
+            scenario["valid"] = False
             continue
-        if len(targets) > 3:
-            s["targets"] = targets[:3]
-        # Écarter les prix manifestement hors de l'échelle du marché analysé.
-        current = float(a.get("_current_price", 0) or 0)
-        if current and any(abs(float(x) - current) / current > 0.15 for x in [lo, hi, stop, *s["targets"]]):
-            s["valid"] = False
+        targets = [float(x) for x in targets[:2]]
+        scenario["targets"] = targets
+        if side == "bullish":
+            coherent = stop < lo and targets[0] > hi and targets[1] > targets[0]
+        else:
+            coherent = stop > hi and targets[0] < lo and targets[1] < targets[0]
+        if not coherent:
+            LOG.warning("Plan %s %s écarté : SL/TP incohérents avec le sens du scénario.", symbol, side)
+            scenario["valid"] = False
+            continue
+        if current and any(abs(float(x) - current) / current > 0.15 for x in [lo, hi, stop, *targets]):
+            LOG.warning("Plan %s %s écarté : niveau trop éloigné du prix actuel.", symbol, side)
+            scenario["valid"] = False
 
 
 def make_chart(df: pd.DataFrame, symbol: str, timeframe: str,
@@ -274,28 +305,57 @@ def make_chart(df: pd.DataFrame, symbol: str, timeframe: str,
                            font=dict(color="#9b2834", size=10), bgcolor="rgba(255,232,234,0.92)",
                            row=1, col=1)
 
-    # Les scénarios sont affichés sur le graphique M5, où l'entrée peut être affinée.
-    if timeframe == "M5":
-        for key, label, color in (("bullish", "HAUSSIER", "#159b62"), ("bearish", "BAISSIER", "#df5966")):
-            s = analysis[key]
-            if not s["valid"]:
-                continue
-            lo, hi = float(s["entry_low"]), float(s["entry_high"])
-            fig.add_hrect(y0=lo, y1=hi, fillcolor="rgba(242,180,55,0.22)",
-                          line=dict(color="#d99b27", width=1.4), row=1, col=1)
-            levels = [("SL", s["stop"], "#e34f5f")]
-            levels += [(f"TP{i+1}", v, "#159b62") for i, v in enumerate(s["targets"])]
-            for name, value, c in levels:
-                fig.add_hline(y=float(value), line_dash="dash", line_color=c, line_width=1.4, row=1, col=1)
-                fig.add_annotation(x=view.time.iloc[-1], y=float(value),
-                                   text=f"{label} {name} {_price(value, symbol)}",
-                                   showarrow=False, xanchor="left", font=dict(color=c, size=9),
-                                   bgcolor="rgba(255,255,255,0.88)", row=1, col=1)
-            fig.add_annotation(x=view.time.iloc[-1], y=(lo + hi) / 2,
-                               text=f"{label} — ENTRÉE {_price(lo, symbol)} à {_price(hi, symbol)}",
+    # Les scénarios chiffrés sont visibles sur M30 ET M5, pas seulement dans le courriel.
+    # Les plans restent conditionnels : les niveaux ne signifient jamais une entrée immédiate.
+    sidebar = []
+    for key, label, color, fill in (
+        ("bullish", "ACHAT", "#118653", "rgba(21,155,98,0.14)"),
+        ("bearish", "VENTE", "#d94b5b", "rgba(227,79,95,0.13)"),
+    ):
+        scenario = analysis[key]
+        if not scenario["valid"]:
+            sidebar.append(f"{label} : EN ATTENTE\n{scenario['trigger']}\nInvalidation : {scenario['invalidation']}")
+            continue
+        lo, hi = float(scenario["entry_low"]), float(scenario["entry_high"])
+        stop = float(scenario["stop"])
+        targets = [float(v) for v in scenario["targets"][:2]]
+        fig.add_hrect(y0=lo, y1=hi, fillcolor=fill,
+                      line=dict(color=color, width=1.8), row=1, col=1)
+        # Niveaux horizontaux distincts pour l'entrée, le stop et les deux objectifs.
+        levels = [("SL", stop, "#df4054", "dash"),
+                  ("TP1", targets[0], "#159b62", "dash"),
+                  ("TP2", targets[1], "#087443", "dot")]
+        for name, value, level_color, dash in levels:
+            fig.add_hline(y=value, line_dash=dash, line_color=level_color,
+                          line_width=1.7, row=1, col=1)
+            fig.add_annotation(x=view.time.iloc[-1], y=value,
+                               text=f"{label} {name} {_price(value, symbol)}",
                                showarrow=False, xanchor="left",
-                               font=dict(color="#80520a", size=10),
-                               bgcolor="rgba(255,243,211,0.96)", row=1, col=1)
+                               font=dict(color=level_color, size=10),
+                               bgcolor="rgba(255,255,255,0.94)", row=1, col=1)
+        fig.add_annotation(x=view.time.iloc[-1], y=(lo + hi) / 2,
+                           text=f"{label} CONDITIONNEL {_price(lo, symbol)} – {_price(hi, symbol)}",
+                           showarrow=False, xanchor="left",
+                           font=dict(color=color, size=10),
+                           bgcolor="rgba(255,255,255,0.96)", row=1, col=1)
+        sidebar.append(
+            f"{label} CONDITIONNEL\nEntrée : {_price(lo, symbol)} – {_price(hi, symbol)}\n"
+            f"SL : {_price(stop, symbol)}\nTP1 : {_price(targets[0], symbol)}\n"
+            f"TP2 : {_price(targets[1], symbol)}\nDéclencheur : {scenario['trigger']}\n"
+            f"Invalidation : {scenario['invalidation']}"
+        )
+
+    has_valid_plan = any(analysis[k]["valid"] for k in ("bullish", "bearish"))
+    decision_header = ("PLANS CONDITIONNELS — AUCUNE ENTRÉE AU MARCHÉ" if has_valid_plan
+                       else "PAS D'ENTRÉE ICI — ATTENDRE LA CONFIRMATION")
+    decision_text = decision_header + "\n\n" + "\n\n".join(sidebar)
+    fig.add_annotation(
+        x=1.025, y=0.98, xref="paper", yref="paper", xanchor="left", yanchor="top",
+        text=decision_text, showarrow=False, align="left",
+        font=dict(family="Arial", size=11, color="#17263a"),
+        bgcolor="rgba(248,250,253,0.98)", bordercolor="#9aaabd", borderwidth=1,
+        borderpad=9,
+    )
 
     fig.add_hline(y=current_price, line_dash="dot", line_color="#26384d",
                   opacity=0.65, line_width=1, row=1, col=1)
@@ -303,7 +363,7 @@ def make_chart(df: pd.DataFrame, symbol: str, timeframe: str,
         template="plotly_white", height=900, width=1700,
         title=dict(text=f"<b>{symbol} — {timeframe}</b> | Biais IA : {analysis['bias']} | Prix : {_price(current_price, symbol)}",
                    x=0.02, xanchor="left", font=dict(size=19, color="#17263a")),
-        margin=dict(l=45, r=250, t=80, b=45), xaxis_rangeslider_visible=False,
+        margin=dict(l=45, r=430, t=80, b=45), xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", y=1.02, x=0.01, font=dict(size=10)),
         paper_bgcolor="#f7f9fc", plot_bgcolor="#ffffff",
         font=dict(family="Arial", color="#17263a"), hovermode="x unified",
@@ -318,15 +378,17 @@ def make_chart(df: pd.DataFrame, symbol: str, timeframe: str,
 
 def _scenario_html(label: str, scenario: dict[str, Any], symbol: str) -> str:
     if not scenario["valid"]:
-        return (f"<h4>Scénario {label} — non déclenché / non exploitable</h4>"
-                f"<p><b>Déclencheur à surveiller :</b> {scenario['trigger']}<br>"
+        return (f"<h3>Scénario {label.upper()} — EN ATTENTE</h3>"
+                f"<p><b>Pas d'entrée pour le moment.</b><br>"
+                f"<b>Déclencheur à attendre :</b> {scenario['trigger']}<br>"
                 f"<b>Invalidation :</b> {scenario['invalidation']}</p>")
-    targets = " | ".join(_price(x, symbol) for x in scenario["targets"]) or "Non définis"
-    return (f"<h4>Scénario {label} — conditionnel</h4>"
+    targets = scenario["targets"][:2]
+    return (f"<h3>Scénario {label.upper()} — ENTRÉE CONDITIONNELLE</h3>"
             f"<p><b>Déclencheur :</b> {scenario['trigger']}<br>"
             f"<b>Zone d'entrée :</b> {_price(scenario['entry_low'], symbol)} à {_price(scenario['entry_high'], symbol)}<br>"
             f"<b>SL :</b> {_price(scenario['stop'], symbol)}<br>"
-            f"<b>Objectifs :</b> {targets}<br>"
+            f"<b>TP1 :</b> {_price(targets[0], symbol)}<br>"
+            f"<b>TP2 :</b> {_price(targets[1], symbol)}<br>"
             f"<b>Invalidation :</b> {scenario['invalidation']}</p>")
 
 
@@ -361,6 +423,8 @@ def build_email_report(oanda_token: str, openai_key: str) -> tuple[EmailMessage,
                 f"<b>Lecture :</b> {analysis['summary']}<br>"
                 f"<b>Structure / momentum :</b> {analysis['structure']} {analysis['momentum']}<br>"
                 f"<b>À surveiller :</b> {analysis['watch_for']}</p>"
+                "<p style='padding:10px;background:#fff3d6;border-left:5px solid #d99b27'><b>PLAN DE TRADING : </b>Entrées conditionnelles uniquement. "
+                "Aucune entrée au marché sans confirmation du déclencheur.</p>"
                 + _scenario_html("haussier", analysis["bullish"], label)
                 + _scenario_html("baissier", analysis["bearish"], label)
             )
